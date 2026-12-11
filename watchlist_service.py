@@ -72,8 +72,8 @@ def add_show_to_watchlist(
 def update_user_show(
     user_id: int,
     user_show_id: int,
-    rating: int,
-    db: Session
+    db: Session,
+    rating: int | None = None
 ):
     show = db.query(UserShow).filter(
         UserShow.id == user_show_id,
@@ -86,7 +86,7 @@ def update_user_show(
             detail="User show not found"
         )
 
-    if rating<1 or rating>10:
+    if rating is not None and not 1 <= rating <= 10:
         raise HTTPException(
             status_code=400,
             detail="Rating must be between 1 and 10"
@@ -94,7 +94,8 @@ def update_user_show(
 
     try:
         show.status="watched"
-        show.rating=rating
+        if rating is not None:
+            show.rating=rating
         db.flush()
         update_user_preferences(user_id, db)
 

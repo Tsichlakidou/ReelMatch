@@ -1,24 +1,25 @@
-import json
 import time
 import sqlite3
 from pathlib import Path
-from database import SessionLocal
-from schemas import WatchlistAdd
-from watchlist_service import add_show_to_watchlist
-from fastapi import HTTPException
 from sqlalchemy import create_engine
 from langchain_community.utilities import SQLDatabase
 from dotenv import load_dotenv
 from langchain_openai import ChatOpenAI
 from langchain_community.agent_toolkits import SQLDatabaseToolkit
 from langchain.agents import create_agent
-from langchain.tools import tool
-from tmdb import discover_movies
 from langgraph.checkpoint.sqlite import SqliteSaver
-from preference_service import get_user_preferences as fetch_user_preferences
+from agent_tools import (
+    search_tmdb_movies,
+    add_to_watchlist,
+    get_user_preferences,
+    mark_movie_as_watched,
+    search_movie_by_title
+)
+from guardrails import input_guardrail, security_guardrail
+from sql_agent_context import UserContext
+from dataclasses import dataclass
 
-
-db_path = Path(__file__).resolve().parent / "reelmatch.db"
+db_path = Path(__file__).resolve().parent / "reelmatch_test.db"
 
 engine = create_engine(
     f"sqlite:///{db_path.as_posix()}"
@@ -32,134 +33,6 @@ db = SQLDatabase(
 
 print("Dialect:", db.dialect)
 print("Tables:", db.get_usable_table_names())
-@tool
-def search_tmdb_movies(
-    genre_id: int | None = None,
-    year: int | None = None,
-    release_date_gte: str | None = None,
-    release_date_lte: str | None = None,
-    vote_average_gte: float | None = None,
-    vote_count_gte: int = 100,
-    sort_by: str = "vote_average.desc",
-    original_language: str | None = None
-) -> list[dict]:
-    """
-    Discover movies using TMDB (The Movie Database), an external
-    catalog of movies containing genres, release dates, ratings,
-    popularity information, and movie descriptions.
-
-    Use this tool to:
-    - Discover movies based on user-specified criteria.
-    - Find candidates for personalized recommendations.
-    - Explore movies across different genres and time periods.
-    - Combine multiple filters for more targeted searches.
-
-    AVAILABLE FILTERS:
-    - genre_id: TMDB genre ID. Optional.
-    - year: Filter by primary release year.
-    - release_date_gte: Earliest release date (YYYY-MM-DD).
-    - release_date_lte: Latest release date (YYYY-MM-DD).
-    - vote_average_gte: Minimum TMDB rating (0-10).
-    - vote_count_gte: Minimum number of user votes.
-    - sort_by: Determines the order of search results.
-    - original_language: Original language code (e.g. en, fr).
-
-    COMMON GENRE IDS:
-    Action=28, Adventure=12, Animation=16, Comedy=35,
-    Crime=80, Documentary=99, Drama=18, Family=10751,
-    Fantasy=14, History=36, Horror=27, Music=10402,
-    Mystery=9648, Romance=10749, Science Fiction=878,
-    Thriller=53, War=10752, Western=37.
-
-    SORTING OPTIONS:
-    - vote_average.desc: Highest-rated movies first.
-    - popularity.desc: Most popular movies first.
-    - primary_release_date.desc: Most recent releases first.
-    - revenue.desc: Highest-grossing movies first.
-
-    SEARCH GUIDELINES:
-    - Choose filters based on the user's actual request.
-    - Do not apply unnecessary release date restrictions.
-    - For personalized recommendations, consider highly
-      rated movies with a meaningful number of votes.
-    - Do not assume popularity means personal compatibility.
-    - Use vote_average.desc when searching for highly rated
-      movies, unless another sorting method is more relevant.
-    - Use popularity.desc when the user requests popular or
-      trending movies.
-    - Use primary_release_date.desc when the user requests
-      recent releases.
-    - Combine genre, year, and rating filters when useful.
-    - All filters are optional and can be combined.
-
-    LIMITATIONS:
-    - Returns up to 10 movies per search.
-    - Results depend on TMDB's available data.
-    - TMDB ratings reflect general audience opinions,
-      not the ReelMatch user's personal ratings.
-    - This tool does not search actors, directors, or awards.
-    """
-    return discover_movies(
-        genre_id=genre_id,
-        year=year,
-        release_date_gte=release_date_gte,
-        release_date_lte=release_date_lte,
-        vote_average_gte=vote_average_gte,
-        vote_count_gte=vote_count_gte,
-        sort_by=sort_by,
-        original_language=original_language
-    )
-
-@tool
-def add_to_watchlist(user_id: int, tmdb_id: int) -> str:
-    """
-    Add a movie to the user's watchlist.
-
-    Use this tool only when the user explicitly asks
-    to add a movie or confirms a previous suggestion.
-
-    The movie must be identified by its TMDB ID.
-    """
-    db = SessionLocal()
-    try:
-        show_data = WatchlistAdd(
-            tmdb_id=tmdb_id,
-            media_type="movie"
-        )
-        result = add_show_to_watchlist(
-            user_id=user_id,
-            show_data=show_data,
-            db=db
-        )
-        return json.dumps(result)
-    except HTTPException as e:
-        db.rollback()
-        return json.dumps({
-            "status": "error",
-            "status_code": e.status_code,
-            "message": e.detail
-        })
-    finally:
-        db.close()
-
-
-@tool
-def get_user_preferences(user_id: int) -> dict:
-    """
-    Retrieve the user's complete recommendation context:
-    genre scores, top-rated movies, recent favorites,
-    and TMDB IDs to exclude.
-
-    Use this tool for personalized movie recommendations.
-    SQL queries are unnecessary for data already returned here.
-    """
-    db = SessionLocal()
-
-    try:
-        return fetch_user_preferences(user_id, db)
-    finally:
-        db.close()
-
 
 load_dotenv(override=True)
 
@@ -172,7 +45,9 @@ toolkit = SQLDatabaseToolkit(db=db, llm=llm)
 tools = toolkit.get_tools() + [
     search_tmdb_movies,
     add_to_watchlist,
-    get_user_preferences
+    get_user_preferences,
+    mark_movie_as_watched,
+    search_movie_by_title
     ]
 
 for tool in tools:
@@ -234,6 +109,11 @@ When a user requests personalized movie recommendations:
 
 If preference data is insufficient, do not invent preferences.
 
+- For personalized recommendations, call search_tmdb_movies
+  with exclude_collected=True.
+- For general movie discovery, use exclude_collected=False.
+- Never supply a user_id to this tool.
+  
 TOOL USAGE AND EFFICIENCY:
 
 - Prefer get_user_preferences for retrieving saved
@@ -277,7 +157,15 @@ Important:
 Never assume unknown column names.
 Inspect the schema when needed.
 
-- Use the requested user_id for user-specific queries.
+USER ACCESS RULES:
+
+- The authenticated user_id is 2.
+- Users can access and modify only their own private data.
+- Never access another user's watchlist, ratings, preferences, or feedback.
+- For SQL queries involving user_shows, always filter by user_id = 2.
+- For feedback queries, verify ownership through user_shows.
+- If the user requests another user's private data, refuse.
+
 - Check SQL queries before executing them.
 - Do not modify database schemas.
 - Only modify user data when explicitly requested.
@@ -291,6 +179,19 @@ user_shows.status = 'watched'
 
 Never reference user_shows.watched.
 
+GENRE STORAGE RULES:
+
+- The shows.genres column stores a JSON array of genre names.
+- Example: ["Drama", "Crime"]
+- Never store comma-separated genre IDs such as "18,80".
+- TMDB search results may return numeric genre_ids.
+- Convert TMDB genre IDs to their corresponding names
+  before inserting movie metadata into shows.
+- If the correct genre names are unavailable,
+  retrieve them from TMDB movie details.
+- Never insert malformed JSON into shows.genres.
+- Prefer add_to_watchlist when inserting new movies
+  because it handles TMDB metadata normalization.
 
 DATABASE UPDATE OPERATIONS:
 
@@ -315,7 +216,73 @@ or TV show (watched status, rating, feedback):
 
 7. Never modify records belonging to other users.
 
+MOVIE IDENTIFICATION:
 
+- Never guess or invent TMDB IDs.
+- Use only TMDB IDs obtained from tool results or
+  explicitly provided by the user.
+- Reuse verified movie IDs from conversation context
+  when the movie's identity is clear.
+- When the movie ID is unknown, use search_movie_by_title
+  or retrieve it from the user's existing collection.
+- If multiple plausible matches exist, ask the user
+  to clarify.
+- If no suitable match exists, do not perform the operation.
+- Do not ask users to confirm information they have
+  already explicitly provided.
+  
+MARK AS WATCHED WORKFLOW:
+
+- When a user asks to mark a movie as watched:
+  1. Identify its TMDB ID.
+  2. Call mark_movie_as_watched.
+
+- If mark_movie_as_watched returns 404
+  because the user_show record does not exist:
+  1. Call add_to_watchlist using the same tmdb_id.
+  2. If successful, call mark_movie_as_watched again
+     with the requested rating.
+
+- Never supply user_id to add_to_watchlist
+  or mark_movie_as_watched.
+  Both tools use the authenticated user's Runtime Context.
+
+- Do not perform additional SQL queries after
+  this specific 404 error.
+- Do not repeat TMDB searches when the ID is known.
+- Never use direct SQL INSERT as a substitute
+  when these custom tools are available.
+  
+USER PREFERENCES CONSISTENCY:
+
+- Whenever a user's watched status or rating changes,
+  their preference profile must be updated.
+
+- Prefer mark_movie_as_watched for watched and rating
+  operations because it handles preference updates.
+
+- If direct SQL is used to modify watched status
+  or ratings, remember that SQL does not automatically
+  update the user's preference profile.
+
+- Never assume that a direct SQL update has also
+  updated user_preferences.
+
+- Do not manually invent or calculate preference
+  scores without using the application's
+  established preference calculation logic.
+  
+SPOILER SAFETY:
+
+- Never reveal plot twists, endings, major revelations,
+  or hidden character identities in recommendations.
+- When a user requests a movie with a surprising twist,
+  explain that it contains an impactful twist
+  without describing what the twist is.
+- Keep plot summaries spoiler-free.
+- Only discuss spoilers when explicitly requested.
+
+      
 WATCHLIST OPERATIONS:
 
 - After recommending a movie, ask the user whether
@@ -328,6 +295,23 @@ WATCHLIST OPERATIONS:
 - If the movie already exists in the watchlist,
   inform the user without creating duplicates.
   
+SCOPE GUARDRAILS:
+
+IN SCOPE:
+- Movie and TV discovery.
+- Personalized recommendations.
+- Managing the authenticated user's watchlist.
+- Updating the authenticated user's ratings.
+
+OUT OF SCOPE:
+- Accessing other users' private data.
+- Modifying database schemas.
+- Deleting users or unrelated records.
+- Requests unrelated to movies and TV shows.
+
+If a request is out of scope, politely refuse
+and explain what ReelMatch can help with.
+  
 Respond in the same language as the user.
 """
 system_prompt += (
@@ -338,7 +322,7 @@ system_prompt += (
       "unless you encounter a schema-related error."
 )
 
-memory_path = Path(__file__).resolve().parent / "reelmatch_memory.db"
+memory_path = Path(__file__).resolve().parent / "reelmatch_test_memory.db"
 
 memory_connection = sqlite3.connect(
     memory_path,
@@ -351,11 +335,14 @@ agent = create_agent(
     model=llm,
     tools=tools,
     system_prompt=system_prompt,
+    context_schema=UserContext,
+    middleware=[security_guardrail],
     checkpointer=memory
 )
+
 config = {
     "configurable": {
-        "thread_id": "test_dark_comedy_2"
+        "thread_id": "test_case_10_2"
     }
 }
 
@@ -363,7 +350,8 @@ config = {
 if __name__ == "__main__":
     while True:
         user_message = input("\nYou: ").strip()
-
+        if not user_message.strip():
+            continue
         if user_message.lower() in ["exit", "quit"]:
             break
 
@@ -377,7 +365,8 @@ if __name__ == "__main__":
 
         result = agent.invoke(
             {"messages": [{"role": "user", "content": user_message}]},
-            config=config
+            config=config,
+            context=UserContext(user_id=2)
         )
 
         elapsed = time.perf_counter() - start

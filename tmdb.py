@@ -116,7 +116,7 @@ def discover_movies(
     data = response.json()
     movies = data.get("results", [])
     results = []
-    for movie in movies[:10]:
+    for movie in movies[:20]:
         show = {
             "tmdb_id": movie["id"],
             "title": movie["title"],
